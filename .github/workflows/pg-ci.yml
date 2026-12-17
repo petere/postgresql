@@ -1226,6 +1226,35 @@ jobs:
         -Dsystemd=enabled
         -Duuid=ossp
 
+      # Features for cross compilation to architectures whose libraries
+      # are available via Debian multiarch, approximating the Debian
+      # PostgreSQL packaging (except LLVM, which is hard to cross
+      # compile).
+      MESON_CROSS_FEATURES: >-
+        -Dauto_features=disabled
+        -Ddtrace=enabled
+        -Dgssapi=enabled
+        -Dicu=enabled
+        -Dldap=enabled
+        -Dlibcurl=enabled
+        -Dlibnuma=enabled
+        -Dliburing=enabled
+        -Dlibxml=enabled
+        -Dlibxslt=enabled
+        -Dlz4=enabled
+        -Dnls=enabled
+        -Dpam=enabled
+        -Dplperl=enabled
+        -Dplpython=enabled
+        -Dpltcl=enabled
+        -Dreadline=enabled
+        -Dselinux=enabled
+        -Dssl=openssl
+        -Dsystemd=enabled
+        -Duuid=e2fs
+        -Dzlib=enabled
+        -Dzstd=enabled
+
       PARALLEL_CHECKS: 7
 
     steps:
@@ -1356,17 +1385,68 @@ jobs:
       ###
 
       # XXX: These should eventually be installed in the container image.
+      #
+      # For the architectures that Debian supports as release architectures
+      # (arm64, armhf, s390x), we install the build dependencies for those
+      # architectures via multiarch.  The other architectures are only
+      # available in debian-ports, so we only have the compiler and C
+      # library for those.
+      #
+      # The man and doc paths are excluded because some multiarch -dev
+      # packages (e.g., libpsl-dev, via libcurl) have man pages that differ
+      # between architectures, so they cannot be co-installed otherwise.
       - name: Install cross compilers
         if: ${{ !cancelled() }}
         run: |
+          multiarch_archs="arm64 armhf s390x"
+          multiarch_pkgs="
+            libc6-dev
+            libcurl4-openssl-dev
+            libicu-dev
+            libkrb5-dev
+            libldap-dev
+            liblz4-dev
+            libnuma-dev
+            libpam0g-dev
+            libperl-dev
+            libpython3-dev
+            libreadline-dev
+            libselinux1-dev
+            libssl-dev
+            libsystemd-dev
+            liburing-dev
+            libxml2-dev
+            libxslt1-dev
+            libzstd-dev
+            systemtap-sdt-dev
+            tcl-dev
+            uuid-dev
+            zlib1g-dev
+          "
+
+          cat > /etc/dpkg/dpkg.cfg.d/excludes <<EOF
+          path-exclude=/usr/share/man/*
+          path-exclude=/usr/share/doc/*
+          EOF
+
+          pkgs=""
+          for arch in $multiarch_archs; do
+            dpkg --add-architecture $arch
+            for pkg in $multiarch_pkgs; do
+              pkgs="$pkgs $pkg:$arch"
+            done
+          done
+
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
-            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
+            systemtap-sdt-dev \
+            gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabihf \
             gcc-loongarch64-linux-gnu libc6-dev-loong64-cross \
             gcc-powerpc-linux-gnu libc6-dev-powerpc-cross \
             gcc-powerpc64-linux-gnu libc6-dev-ppc64-cross \
-            gcc-s390x-linux-gnu libc6-dev-s390x-cross
+            gcc-s390x-linux-gnu \
+            $pkgs
 
       - name: Set build concurrency for cross compilation
         if: ${{ !cancelled() }}
@@ -1386,6 +1466,7 @@ jobs:
               CROSS_CPU_FAMILY: s390x
               CROSS_CPU: s390x
               CROSS_ENDIAN: big
+              CONF: ${{env.MESON_CROSS_FEATURES}}
             run: &cross_compiler_warnings_cmd |
               # ccache is spelled out here because meson's automatic ccache
               # detection does not apply to compilers that are named in a
@@ -1396,6 +1477,7 @@ jobs:
               c = ['ccache', '$CROSS_TRIPLET-gcc']
               ar = '$CROSS_TRIPLET-ar'
               strip = '$CROSS_TRIPLET-strip'
+              pkg-config = '$CROSS_TRIPLET-pkg-config'
 
               [host_machine]
               system = 'linux'
@@ -1404,16 +1486,26 @@ jobs:
               endian = '$CROSS_ENDIAN'
               EOF
 
+              # Without this, meson would get the settings for embedding
+              # Perl from the build machine's Perl installation.  Debian's
+              # libperl-dev provides the target's Config.pm for this
+              # purpose.
+              perl_cross_config=$(ls -d /usr/lib/$CROSS_TRIPLET/perl/cross-config-* 2>/dev/null | head -n 1)
+
               echo "::group::configure"
+              PERL5LIB=$perl_cross_config \
               meson setup \
                 --cross-file "$BUILD_DIR.cross" \
                 -Dwerror=true \
                 -Ddebug=false \
                 -Dcassert=true \
-                -Dauto_features=disabled \
+                ${{env.CONF}} \
                 "$BUILD_DIR"
               echo "::endgroup::"
 
+              # dtrace -G (systemtap) uses $CC and $CPP to compile the
+              # probes object file.
+              CC=$CROSS_TRIPLET-gcc CPP=$CROSS_TRIPLET-cpp \
               ninja -C "$BUILD_DIR" --quiet -j "$NINJA_JOBS" all
 
           # 32-bit big-endian
@@ -1425,6 +1517,7 @@ jobs:
               CROSS_CPU_FAMILY: ppc
               CROSS_CPU: ppc
               CROSS_ENDIAN: big
+              CONF: -Dauto_features=disabled
             run: *cross_compiler_warnings_cmd
 
           # 64-bit big-endian
@@ -1436,6 +1529,7 @@ jobs:
               CROSS_CPU_FAMILY: ppc64
               CROSS_CPU: ppc64
               CROSS_ENDIAN: big
+              CONF: -Dauto_features=disabled
             run: *cross_compiler_warnings_cmd
 
           # 32-bit ARM
@@ -1447,6 +1541,7 @@ jobs:
               CROSS_CPU_FAMILY: arm
               CROSS_CPU: armv7
               CROSS_ENDIAN: little
+              CONF: ${{env.MESON_CROSS_FEATURES}}
             run: *cross_compiler_warnings_cmd
 
           # 64-bit ARM, with gcc and Linux (macOS covers clang and Darwin)
@@ -1458,6 +1553,7 @@ jobs:
               CROSS_CPU_FAMILY: aarch64
               CROSS_CPU: aarch64
               CROSS_ENDIAN: little
+              CONF: ${{env.MESON_CROSS_FEATURES}}
             run: *cross_compiler_warnings_cmd
 
           - name: loongarch64 warnings (cross compilation)
@@ -1468,6 +1564,7 @@ jobs:
               CROSS_CPU_FAMILY: loongarch64
               CROSS_CPU: loongarch64
               CROSS_ENDIAN: little
+              CONF: -Dauto_features=disabled
             run: *cross_compiler_warnings_cmd
 
       - *ccache_decide_save_step
