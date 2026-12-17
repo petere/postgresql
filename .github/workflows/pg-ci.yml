@@ -1237,7 +1237,7 @@ jobs:
       # Share the runner's CPUs between the seven parallel builds below,
       # rather than letting each ninja invocation use all of them.
       - name: Set build concurrency
-        run: |
+        run: &set_build_concurrency_cmd |
           jobs=$(( $(nproc) / $PARALLEL_CHECKS ))
           if [ "$jobs" -lt 1 ]; then jobs=1; fi
           echo "Ninja jobs per build: $jobs"
@@ -1349,6 +1349,126 @@ jobs:
 
               ninja -C "$BUILD_DIR" --quiet -j "$NINJA_JOBS" -k 0 \
                 headerscheck cpluspluscheck
+
+      ###
+      # Cross compilation to other Linux architectures, to see warnings in
+      # code that is specific to big-endian or non-x86 platforms
+      ###
+
+      # XXX: These should eventually be installed in the container image.
+      - name: Install cross compilers
+        if: ${{ !cancelled() }}
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
+            gcc-loongarch64-linux-gnu libc6-dev-loong64-cross \
+            gcc-powerpc-linux-gnu libc6-dev-powerpc-cross \
+            gcc-powerpc64-linux-gnu libc6-dev-ppc64-cross \
+            gcc-s390x-linux-gnu libc6-dev-s390x-cross
+
+      - name: Set build concurrency for cross compilation
+        if: ${{ !cancelled() }}
+        env:
+          PARALLEL_CHECKS: 6
+        run: *set_build_concurrency_cmd
+
+      # Update PARALLEL_CHECKS in the previous step when adding or removing
+      # a check.
+      - parallel:
+          # 64-bit big-endian
+          - name: s390x warnings (cross compilation)
+            if: ${{ !cancelled() }}
+            env:
+              BUILD_DIR: build/cross-s390x
+              CROSS_TRIPLET: s390x-linux-gnu
+              CROSS_CPU_FAMILY: s390x
+              CROSS_CPU: s390x
+              CROSS_ENDIAN: big
+            run: &cross_compiler_warnings_cmd |
+              # ccache is spelled out here because meson's automatic ccache
+              # detection does not apply to compilers that are named in a
+              # cross file.
+              mkdir -p "$BUILD_DIR"
+              cat > "$BUILD_DIR.cross" <<EOF
+              [binaries]
+              c = ['ccache', '$CROSS_TRIPLET-gcc']
+              ar = '$CROSS_TRIPLET-ar'
+              strip = '$CROSS_TRIPLET-strip'
+
+              [host_machine]
+              system = 'linux'
+              cpu_family = '$CROSS_CPU_FAMILY'
+              cpu = '$CROSS_CPU'
+              endian = '$CROSS_ENDIAN'
+              EOF
+
+              echo "::group::configure"
+              meson setup \
+                --cross-file "$BUILD_DIR.cross" \
+                -Dwerror=true \
+                -Ddebug=false \
+                -Dcassert=true \
+                -Dauto_features=disabled \
+                "$BUILD_DIR"
+              echo "::endgroup::"
+
+              ninja -C "$BUILD_DIR" --quiet -j "$NINJA_JOBS" all
+
+          # 32-bit big-endian
+          - name: powerpc warnings (cross compilation)
+            if: ${{ !cancelled() }}
+            env:
+              BUILD_DIR: build/cross-powerpc
+              CROSS_TRIPLET: powerpc-linux-gnu
+              CROSS_CPU_FAMILY: ppc
+              CROSS_CPU: ppc
+              CROSS_ENDIAN: big
+            run: *cross_compiler_warnings_cmd
+
+          # 64-bit big-endian
+          - name: powerpc64 warnings (cross compilation)
+            if: ${{ !cancelled() }}
+            env:
+              BUILD_DIR: build/cross-powerpc64
+              CROSS_TRIPLET: powerpc64-linux-gnu
+              CROSS_CPU_FAMILY: ppc64
+              CROSS_CPU: ppc64
+              CROSS_ENDIAN: big
+            run: *cross_compiler_warnings_cmd
+
+          # 32-bit ARM
+          - name: armhf warnings (cross compilation)
+            if: ${{ !cancelled() }}
+            env:
+              BUILD_DIR: build/cross-armhf
+              CROSS_TRIPLET: arm-linux-gnueabihf
+              CROSS_CPU_FAMILY: arm
+              CROSS_CPU: armv7
+              CROSS_ENDIAN: little
+            run: *cross_compiler_warnings_cmd
+
+          # 64-bit ARM, with gcc and Linux (macOS covers clang and Darwin)
+          - name: aarch64 warnings (cross compilation)
+            if: ${{ !cancelled() }}
+            env:
+              BUILD_DIR: build/cross-aarch64
+              CROSS_TRIPLET: aarch64-linux-gnu
+              CROSS_CPU_FAMILY: aarch64
+              CROSS_CPU: aarch64
+              CROSS_ENDIAN: little
+            run: *cross_compiler_warnings_cmd
+
+          - name: loongarch64 warnings (cross compilation)
+            if: ${{ !cancelled() }}
+            env:
+              BUILD_DIR: build/cross-loongarch64
+              CROSS_TRIPLET: loongarch64-linux-gnu
+              CROSS_CPU_FAMILY: loongarch64
+              CROSS_CPU: loongarch64
+              CROSS_ENDIAN: little
+            run: *cross_compiler_warnings_cmd
 
       - *ccache_decide_save_step
       - *ccache_save_step
