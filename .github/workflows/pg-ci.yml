@@ -1486,14 +1486,23 @@ jobs:
               endian = '$CROSS_ENDIAN'
               EOF
 
-              # Without this, meson would get the settings for embedding
-              # Perl from the build machine's Perl installation.  Debian's
-              # libperl-dev provides the target's Config.pm for this
-              # purpose.
+              # Without these, meson would get the settings for embedding
+              # Perl and Python from the build machine's installations.
+              # Debian's libperl-dev provides the target's Config.pm, and
+              # libpython3.X-stdlib provides the target's sysconfig data,
+              # for this purpose.  These only exist for multiarch targets.
+              setup_env=""
               perl_cross_config=$(ls -d /usr/lib/$CROSS_TRIPLET/perl/cross-config-* 2>/dev/null | head -n 1)
+              if [ -n "$perl_cross_config" ]; then
+                setup_env="$setup_env PERL5LIB=$perl_cross_config"
+              fi
+              python_sysconfigdata=$(ls /usr/lib/python3*/_sysconfigdata__linux_$CROSS_TRIPLET.py 2>/dev/null | head -n 1)
+              if [ -n "$python_sysconfigdata" ]; then
+                setup_env="$setup_env _PYTHON_SYSCONFIGDATA_NAME=$(basename $python_sysconfigdata .py)"
+              fi
 
               echo "::group::configure"
-              PERL5LIB=$perl_cross_config \
+              env $setup_env \
               meson setup \
                 --cross-file "$BUILD_DIR.cross" \
                 -Dwerror=true \
